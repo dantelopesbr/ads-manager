@@ -6,6 +6,7 @@ import { syncAndGetCreativeRanking } from '@/lib/meta/ig-creative-sync'
 import { CreativeRankingTable, type CreativeRankingRow } from '@/components/criativos/creative-ranking-table'
 
 export const dynamic = 'force-dynamic'
+export const maxDuration = 60
 
 export default async function CriativosPage() {
   const account = await getAccount()

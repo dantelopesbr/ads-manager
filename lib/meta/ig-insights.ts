@@ -83,14 +83,22 @@ export interface IgMediaInsights {
   reach: number | null
   saved: number | null
   shares: number | null
+  /** true when the insights request failed (network or API error) — values are unknown, not zero. */
+  failed?: boolean
 }
 
 // Best-effort per post — older posts or some media types can reject a metric,
 // and one failure shouldn't blank out the rest of the ranking.
 export async function fetchIgMediaInsights(accessToken: string, mediaId: string): Promise<IgMediaInsights> {
   const params = new URLSearchParams({ metric: 'reach,saved,shares', access_token: accessToken })
-  const res = await fetch(`${BASE_URL}/${mediaId}/insights?${params}`)
-  if (!res.ok) return { reach: null, saved: null, shares: null }
+  let res: Response
+  try {
+    res = await fetch(`${BASE_URL}/${mediaId}/insights?${params}`)
+  } catch {
+    // Network-level failure (socket reset, DNS, timeout): degrade this post only.
+    return { reach: null, saved: null, shares: null, failed: true }
+  }
+  if (!res.ok) return { reach: null, saved: null, shares: null, failed: true }
   const json: { data?: { name: string; values?: { value: number }[] }[] } = await res.json()
   const byName: Record<string, number> = {}
   for (const m of json.data ?? []) byName[m.name] = m.values?.[0]?.value ?? 0
@@ -111,11 +119,28 @@ export interface CreativeRow extends IgMedia, IgMediaInsights {
  * a like costs a tap, a save or share means the content was worth keeping
  * or passing on. Weights are a starting heuristic, not a fixed formula.
  */
-function computeEngagementScore(m: IgMedia, ins: IgMediaInsights): number {
+export function computeEngagementScore(m: Pick<IgMedia, 'like_count' | 'comments_count'>, ins: IgMediaInsights): number {
   return m.like_count + m.comments_count * 2 + (ins.saved ?? 0) * 3 + (ins.shares ?? 0) * 4
 }
 
 const DEFAULT_WINDOW_DAYS = 365
+
+// ~1000 posts in the window: firing every insights request at once exhausts
+// sockets on Vercel serverless and surfaces as "fetch failed". Cap in-flight requests.
+const INSIGHTS_CONCURRENCY = 25
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return out
+}
 
 /** Ranks every post published in the last `windowDays` days (by date, not a fixed post count). */
 export async function getCreativeRanking(
@@ -125,7 +150,7 @@ export async function getCreativeRanking(
 ): Promise<CreativeRow[]> {
   const sinceUnix = Math.floor(Date.now() / 1000) - windowDays * 24 * 60 * 60
   const media = await fetchIgMediaSince(accessToken, igBusinessId, sinceUnix)
-  const insights = await Promise.all(media.map(m => fetchIgMediaInsights(accessToken, m.id)))
+  const insights = await mapWithConcurrency(media, INSIGHTS_CONCURRENCY, m => fetchIgMediaInsights(accessToken, m.id))
   return media.map((m, i) => {
     const ins = insights[i]
     const engagementScore = computeEngagementScore(m, ins)

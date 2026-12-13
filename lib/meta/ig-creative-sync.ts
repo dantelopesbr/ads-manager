@@ -1,5 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js'
-import { getCreativeRanking } from './ig-insights'
+import { getCreativeRanking, computeEngagementScore } from './ig-insights'
 
 export interface IgCreativeStatsRow {
   post_id: string
@@ -39,6 +39,31 @@ export async function syncAndGetCreativeRanking(
   igBusinessId: string
 ): Promise<IgCreativeStatsRow[]> {
   const live = await getCreativeRanking(accessToken, igBusinessId)
+
+  // Posts whose insights request failed this run: keep the last saved
+  // reach/saved/shares instead of overwriting them with nulls, and recompute
+  // the score from fresh likes/comments + those saved values.
+  const failedIds = live.filter(p => p.failed).map(p => p.id)
+  if (failedIds.length > 0) {
+    const previous = new Map<string, { reach: number | null; saved: number | null; shares: number | null }>()
+    for (let i = 0; i < failedIds.length; i += 200) {
+      const { data, error } = await supabaseService
+        .from('ig_creative_stats')
+        .select('post_id, reach, saved, shares')
+        .in('post_id', failedIds.slice(i, i + 200))
+      if (error) throw error
+      for (const r of data ?? []) previous.set(r.post_id, { reach: r.reach, saved: r.saved, shares: r.shares })
+    }
+    for (const post of live) {
+      const prev = post.failed ? previous.get(post.id) : undefined
+      if (!prev) continue
+      post.reach = prev.reach
+      post.saved = prev.saved
+      post.shares = prev.shares
+      post.engagementScore = computeEngagementScore(post, prev)
+      post.engagementRate = prev.reach && prev.reach > 0 ? post.engagementScore / prev.reach : null
+    }
+  }
 
   const toUpsert = live.map(post => ({
     post_id: post.id,
